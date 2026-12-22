@@ -147,6 +147,8 @@ for o in things:
 if case == "heavy":
     for o in bpy.data.objects:
         o.select_set(o.parent is None)
+# the same every time here; SEED tries another arrangement
+s.fresh, s.seed = False, int(os.environ.get("SEED", 1))
 bpy.context.view_layer.update()
 before = {o.name: o.matrix_world.copy() for o in bpy.data.objects}
 others = [o for o in bpy.data.objects if not o.select_get() and not (o.parent and o.parent.select_get())]
@@ -202,7 +204,7 @@ for i, a in enumerate(shapes):
     if a[1][2] - (-1 if case == "heap" else 0) < size * .1 + s.gap:
         continue
     pts = scatter(units[i])
-    far = size * .1 + s.gap * 1.5
+    far = size * .13 + s.gap * 1.5      # the simple pieces around odd shapes, like the monkey, leave some space
     near = 9e9
     for b in shapes[:i] + shapes[i + 1:] + env:
         for p in pts[((b[1] - far < pts) & (b[2] + far > pts)).all(1)]:
@@ -247,6 +249,8 @@ if case == "sets":
     alike = min(np.abs(spots[i] - spots[j]).max() for i in range(3) for j in range(i))
     print("least different two sets:", alike.round(3))
     assert alike > .01, "two sets look the same"
+if case == "block":     # four straight sides: nothing was pushed out through a wall
+    assert abs(box[0] - box[1]) < .02 * box[0], "something is outside the block"
 out = os.environ.get("SAVE")
 if out:
     bpy.ops.wm.save_as_mainfile(filepath=os.path.join(out, case + ".blend"))

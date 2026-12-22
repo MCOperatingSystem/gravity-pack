@@ -76,6 +76,7 @@ class Shape:
         self.verts = np.concatenate([h.verts for h in self.real])
         start = np.cumsum([0] + [len(h.verts) for h in self.real])
         self.tris = np.concatenate([h.tris + s for h, s in zip(self.real, start)]).tolist()
+        self.piece = np.concatenate([[k] * len(h.tris) for k, h in enumerate(self.real)])   # of each triangle
         self.normals = np.concatenate([np.cross(h.verts[h.tris[:, 1]] - h.verts[h.tris[:, 0]],
                                                 h.verts[h.tris[:, 2]] - h.verts[h.tris[:, 0]]) for h in self.real])
         self.normals /= np.maximum(np.linalg.norm(self.normals, axis=1), 1e-12)[:, None]
@@ -423,7 +424,7 @@ def main():
             # in a tight pack one or two may keep jittering: don't wait for them
             moved = float(shift.max() if mode == "HEAP" else np.quantile(shift, .97))
             pose = new
-            calm = calm + 1 if moved < .008 else 0
+            calm = calm + 1 if moved < .008 and shift.max() < .06 else 0
             if time.time() - last_told > .2:
                 last_told = time.time()
                 give("live.npy", pose)
@@ -548,8 +549,29 @@ def main():
     checked = time.time()
     turns = [np.array(Quaternion(p[3:]).to_matrix()) if np.isfinite(p).all() else np.eye(3) for p in pose]
 
+    def way_out(i, j, hits):
+        """The shortest push that gets i out of j, going by the faces of the pieces that touch."""
+        best = np.zeros(3)
+        pairs = {(form[i].piece[a], form[j].piece[b]) for a, b in hits}
+        for a, b in pairs:
+            a, b = form[i].real[a], form[j].real[b]
+            pa, pb = a.verts @ turns[i].T + pose[i, :3], b.verts @ turns[j].T + pose[j, :3]
+            least = None
+            for n, own, other in ((-a.n @ turns[i].T, pa, pb), (b.n @ turns[j].T, pb, pa)):
+                if not len(n):
+                    continue
+                # n points from j to i: how far do they reach into each other that way
+                deep = (n @ pb.T).max(1) - (n @ pa.T).min(1)
+                k = deep.argmin()
+                if least is None or deep[k] < least[0]:
+                    least = deep[k], n[k]
+            if least and least[0] > np.linalg.norm(best):
+                best = least[1] * least[0]
+        return best
+
     def ease_apart():
         """The physics lets things sink into each other a hair. Push such pairs apart, a bit at a time."""
+        fewest, best = count + 1, (set(), pose.copy())
         known, stale = [None] * count, set(range(count))
         if len(lost) == count:
             return set()
@@ -564,26 +586,28 @@ def main():
             for a, i in enumerate(used):
                 if tree and (hits := known[i][2].overlap(tree)):
                     away = -(form[i].normals[[h[0] for h in hits]] @ turns[i].T).sum(0)
-                    push[i] += 2 * away / max(np.linalg.norm(away), 1e-9)
+                    push[i] += .01 * away / max(np.linalg.norm(away), 1e-9)
                 if lows[a][2] < ground:
-                    push[i, 2] += 2
+                    push[i, 2] += ground - lows[a][2] + .001
                 for b in np.flatnonzero((lows[:a] < highs[a]).all(1) & (highs[:a] > lows[a]).all(1)):
                     j = used[b]
                     if hits := known[i][2].overlap(known[j][2]):
-                        away = (form[j].normals[[h[1] for h in hits]] @ turns[j].T).sum(0) - (
-                            form[i].normals[[h[0] for h in hits]] @ turns[i].T).sum(0)
-                        if np.linalg.norm(away) < .1:
-                            away = pose[i, :3] - pose[j, :3]
-                        away = away / max(np.linalg.norm(away), 1e-9)
+                        away = way_out(i, j, hits)
+                        away *= .5 + .002 / max(np.linalg.norm(away), 1e-6)
                         push[i] += away
                         push[j] -= away
             stale = set(np.flatnonzero(np.abs(push).max(1) > 1e-9).tolist())
             if job.get("debug") and turn_no % 30 == 0:
                 print("easing", turn_no, len(stale), round(time.time() - checked, 1))
-            if not stale or time.time() - checked > 20:
+            if len(stale) < fewest:
+                fewest, best, since = len(stale), (stale, pose.copy()), turn_no
+            if not stale or turn_no - since > 40 or time.time() - checked > 20:
                 break
-            pose[:, :3] += push * (.004 if turn_no < 60 else .007)
-        return stale
+            far = np.linalg.norm(push, axis=1)
+            pose[:, :3] += push * np.minimum(1, .04 / np.maximum(far, 1e-9))[:, None]
+        # some may be locked into each other: keep the best there was, those are moved one by one
+        pose[:] = best[1]
+        return best[0]
 
     if mode == "BOX" and not len(static):       # all of it a hair wider first, which solves most
         base = np.array([*middle, floor])
