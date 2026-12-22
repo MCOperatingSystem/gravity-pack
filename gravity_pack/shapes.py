@@ -155,6 +155,11 @@ def hollow(soup):
     return _Piece(soup).hollow > .012 * float(np.ptp(soup.reshape(-1, 3), axis=0).max())
 
 
+def some(points, most=3000):
+    """Evenly picked: enough to judge by, and much faster for heavy meshes."""
+    return points[::-(-len(points) // most)]
+
+
 def simplify(soup, cells=96, limit=20000):
     """Fewer triangles for heavy meshes. Also returns how far the surface may have moved."""
     if len(soup) <= limit:
@@ -167,6 +172,15 @@ def simplify(soup, cells=96, limit=20000):
     keys = np.sort((ids[:, 0] * 1000003 + ids[:, 1] * 1009 + ids[:, 2]).reshape(-1, 3), axis=1)
     _, first = np.unique(keys, axis=0, return_index=True)
     return (ids * step + low).reshape(-1, 3, 3)[first], moved
+
+
+def sketch(soup, most):
+    """At most about that many triangles, to look at."""
+    for cells in (96, 64, 40, 24, 14):
+        if len(soup) <= most:
+            break
+        soup, _ = simplify(soup, cells, most)
+    return soup
 
 
 def clip(soup, axis, at):
@@ -199,7 +213,8 @@ class _Piece:
     def __init__(self, soup, hull=None):
         self.soup = soup
         points = soup.reshape(-1, 3)
-        self.hull = hull or Hull(extremes(points))
+        self.hull = hull or Hull(extremes(some(points)))
+        soup = some(soup)
         # hollows: places where a step off the surface is still inside the hull
         normal = np.cross(soup[:, 1] - soup[:, 0], soup[:, 2] - soup[:, 0])
         area = np.linalg.norm(normal, axis=1)
@@ -220,7 +235,7 @@ class _Piece:
                 parts = clip(self.soup, axis, low[axis] + (high[axis] - low[axis]) * f)
                 if not len(parts[0]) or not len(parts[1]):
                     continue
-                hulls = [Hull(extremes(p.reshape(-1, 3))) for p in parts]
+                hulls = [Hull(extremes(some(p.reshape(-1, 3)))) for p in parts]
                 # equal: rather through the middle of the longest side
                 cost = sum(h.volume for h in hulls) + self.hull.volume * (
                     .04 * abs(f - .5) + .02 * (1 - (high[axis] - low[axis]) / long))
@@ -229,8 +244,10 @@ class _Piece:
         return [_Piece(p, h) for p, h in zip(best[1], best[2])] if best else None
 
 
-def pieces(soup, most):
-    """Groups of points; the hulls around them follow the shape, hollows included."""
+def pieces(soup, most, exact=1.):
+    """Groups of points; the hulls around them follow the shape, hollows included. More exact: it takes
+    more pieces before a hollow is left filled."""
+    off, waste = .012 / exact, .03 / exact
     size = float(np.ptp(soup.reshape(-1, 3), axis=0).max())
     if np.einsum("ij,ij->i", soup[:, 0], np.cross(soup[:, 1], soup[:, 2])).sum() < 0:
         soup = soup[:, ::-1]        # inside out
@@ -238,13 +255,14 @@ def pieces(soup, most):
     while todo and len(todo) + len(done) < most:
         todo.sort(key=lambda p: p.hollow * p.hull.volume)
         piece = todo.pop()
-        parts = piece.split() if piece.hollow > size * .012 else None
+        parts = piece.split() if piece.hollow > size * off else None
         if parts:
             todo += parts
         else:
             done.append(piece)
     done += todo
     groups = [(p.hull.volume, p.soup.reshape(-1, 3), p.hull) for p in done]
+    tried = {}
     while len(groups) > 1:      # put back together what didn't need cutting
         best = None
         for i in range(len(groups)):
@@ -253,12 +271,15 @@ def pieces(soup, most):
                 if ((a[2].verts.min(0) > b[2].verts.max(0) + size * .01)
                         | (b[2].verts.min(0) > a[2].verts.max(0) + size * .01)).any():
                     continue
-                hull = Hull(extremes(np.concatenate([a[2].verts, b[2].verts])))
+                pair = id(a[2]), id(b[2])
+                if pair not in tried:
+                    tried[pair] = Hull(extremes(np.concatenate([a[2].verts, b[2].verts]))), a, b   # a, b: ids stay taken
+                hull = tried[pair][0]
                 shared = np.minimum(a[2].verts.max(0), b[2].verts.max(0)) - np.maximum(
                     a[2].verts.min(0), b[2].verts.min(0))
                 both = max(a[0] + b[0] - float(np.prod(np.maximum(shared, 0))), a[0], b[0])
                 extra = hull.volume - both
-                if extra < .03 * hull.volume and (best is None or extra < best[0]):
+                if extra < waste * hull.volume and (best is None or extra < best[0]):
                     best = extra, i, j, hull, both
         if not best:
             break

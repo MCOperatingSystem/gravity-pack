@@ -28,7 +28,7 @@ jobs:
           blender --version
       - name: Pack for real and look for overlaps
         run: |
-          for case in goblets block heap heavy many mixed closed sets bounds-box bounds-ball bounds-L bounds-crate; do
+          for case in goblets block heap heavy many mixed closed sets bananas-heap bananas-box bunches one-heap one-box one-crate one-ball bounds-box bounds-ball bounds-L bounds-crate; do
             echo "::group::$case"
             timeout 400 blender -b --factory-startup --python-exit-code 1 -P tests/run.py -- "$case"
             echo "::endgroup::"

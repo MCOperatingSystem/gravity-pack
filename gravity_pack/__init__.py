@@ -267,6 +267,7 @@ class Job:
         with open(os.path.join(self.folder, "job.json"), "w") as f:
             json.dump({"mode": s.mode, "shapes": len(c.shapes), "units": c.units, "count": count, "fill": fill,
                        "limit": LIMIT, "gap": s.gap, "width": s.width, "tumble": s.tumble, "shake": s.shake,
+                       "one": s.one,
                        "seed": seed, "floor": floor, "spot": [float(v) for v in middle], "seconds": 240,
                        "debug": bool(os.environ.get("GRAVITY_PACK_DEBUG"))}, f)
 
@@ -401,6 +402,8 @@ class Job:
             if self.contents.container and self.number and len(self.contents.box) < 200000:
                 self.box_batch = solid(shader, self.contents.box + self.shift, (.6, .6, .65), .3)
         for i, row in enumerate(self.live):
+            if row[7]:      # not there yet, or it didn't fit
+                continue
             with gpu.matrix.push_pop():
                 gpu.matrix.multiply_matrix(Matrix.LocRotScale(Vector(row[:3]), Quaternion(row[3:7]), None))
                 self.batches[self.contents.units[self.plan[i]][0]].draw(shader)
@@ -676,6 +679,8 @@ class GravityPackSettings(bpy.types.PropertyGroup):
                        description="Extra space to keep between objects")
     tumble: BoolProperty(name="Random Rotation", default=True, description="Off: they start out turned as they are now")
     shake: BoolProperty(name="Shake Tighter", default=True, description="Shakes everything so it sinks closer together")
+    one: BoolProperty(name="One by One", description="Drops an object, waits until it lies still, then drops the next. "
+                                                     "Takes longer, and every object keeps its exact shape")
     use_scene: BoolProperty(name="Land on Things", default=True,
                             description="Objects around them, like a table, hold them up. Off: only the floor does")
     sets: IntProperty(name="Sets", default=1, min=1, max=20,
@@ -716,7 +721,8 @@ class GRAVITY_PT_panel(bpy.types.Panel):
         col = layout.column()
         col.prop(s, "gap")
         col.prop(s, "tumble")
-        if s.mode != 'HEAP':
+        col.prop(s, "one")
+        if s.mode != 'HEAP' and not s.one:
             col.prop(s, "shake")
         col.prop(s, "use_scene")
         col.prop(s, "keep")
