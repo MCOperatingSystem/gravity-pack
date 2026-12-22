@@ -113,6 +113,27 @@ elif case == "mixed":      # sizes far apart, in a round bucket with a handle
     s.container = b
     b.select_set(False)
     ring.select_set(False)
+elif case.startswith("bounds"):
+    # what they're kept in: a turned closed box, a ball, an L, a hollow crate (counts as its outside)
+    kind = case[7:]
+    if kind == "box":
+        b = put(prim("cube_add", size=1), (2, 0, 1), "limit")
+        b.scale, b.rotation_euler = (1, .6, .8), (.3, .2, .5)
+    elif kind == "ball":
+        b = put(prim("uv_sphere_add", radius=.6), (2, 0, .6), "limit")
+    elif kind == "L":
+        me = bpy.data.meshes.new("L")
+        ring = [(0, 0), (1, 0), (1, .4), (.4, .4), (.4, 1), (0, 1)]
+        me.from_pydata([(x, y, z) for z in (0, .5) for x, y in ring], [],
+                       [(5, 4, 3, 2, 1, 0), (6, 7, 8, 9, 10, 11)] + [(i, (i + 1) % 6, (i + 1) % 6 + 6, i + 6) for i in range(6)])
+        b = put(me, (2, 0, 0), "limit")
+    else:
+        b = crate()
+        b.name = "limit"
+    k = .6 if kind == "crate" else 1
+    things = [put(goblet(.3 * k), (0, 0, 0)), put(prim("ico_sphere_add", radius=.08 * k), (.3, 0, 0)),
+              put(prim("cube_add", size=.16 * k), (.5, 0, 0))]
+    s.mode, s.container, s.amount = 'BOUNDS', b, 'FULL'
 elif case == "sets":       # three crates with the same content, none alike, the originals stay
     s.mode, s.container, s.sets, s.keep = 'CONTAINER', crate(), 3, True
     things = [put(goblet(), (i * .2, 0, 0)) for i in range(5)]
@@ -166,7 +187,7 @@ if case == "closed":
     print("PASS closed")
     sys.exit()
 shapes = [world(o) for o in units]
-env = [world(o) for o in others + [o for o in bpy.data.objects if o.name.startswith('crate.')] if not o.parent]
+env = [] if case.startswith('bounds') else [world(o) for o in others + [o for o in bpy.data.objects if o.name.startswith('crate.')] if not o.parent]
 bad = 0
 for i, a in enumerate(shapes):
     for b in shapes[:i] + env:
@@ -195,6 +216,26 @@ for i, a in enumerate(shapes):
         print("loose", units[i].name, f"{near:.3f} {far:.3f}", a[1].round(3), a[2].round(3))
 print(f"units {len(units)} overlaps {bad} loose {loose} size {box.round(2)} low {allv[:, 2].min():.4f}",
       f"objects {len(bpy.data.objects)} rigid {sum(o.rigid_body is not None for o in bpy.data.objects)}")
+if case.startswith("bounds"):
+    import bmesh
+    b = bpy.data.objects["limit"]
+    bm = bmesh.new()
+    bm.from_mesh(b.data)
+    if kind == "crate":
+        bmesh.ops.delete(bm, geom=bmesh.ops.convex_hull(bm, input=bm.verts)["geom_interior"], context='VERTS')
+    bm.transform(b.matrix_world)
+    limit = BVHTree.FromBMesh(bm)
+    out = 0
+    for p in allv:
+        near, n, _, far = limit.find_nearest(p)
+        out = max(out, far if (Vector(p) - near).dot(n) > 1e-6 else 0)
+    solid = 0
+    for o in units:
+        m = bmesh.new()
+        m.from_mesh(o.data)
+        solid += m.calc_volume()
+    print(f"sticks out {out:.5f}, filled {solid / bm.calc_volume(signed=False):.0%}, wire {b.display_type}")
+    assert out < 1e-4 and b.display_type == 'WIRE' and len(units) > 20
 if case == "sets":
     assert all(o.matrix_world == before[o.name] for o in things), "an original moved"
     homes = [c for c in bpy.data.collections if c.name.startswith("Gravity Pack")]
