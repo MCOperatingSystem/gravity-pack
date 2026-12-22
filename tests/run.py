@@ -113,6 +113,10 @@ elif case == "mixed":      # sizes far apart, in a round bucket with a handle
     s.container = b
     b.select_set(False)
     ring.select_set(False)
+elif case == "sets":       # three crates with the same content, none alike, the originals stay
+    s.mode, s.container, s.sets, s.keep = 'CONTAINER', crate(), 3, True
+    things = [put(goblet(), (i * .2, 0, 0)) for i in range(5)]
+    s.amount, s.count = 'COUNT', 20
 elif case == "closed":
     s.mode, s.container = 'CONTAINER', put(prim("cube_add", size=1), (2, 0, 0), "solid")
     things = [put(prim("cube_add", size=.2), (0, i, .5)) for i in range(3)]
@@ -162,7 +166,7 @@ if case == "closed":
     print("PASS closed")
     sys.exit()
 shapes = [world(o) for o in units]
-env = [world(o) for o in others if not o.parent]
+env = [world(o) for o in others + [o for o in bpy.data.objects if o.name.startswith('crate.')] if not o.parent]
 bad = 0
 for i, a in enumerate(shapes):
     for b in shapes[:i] + env:
@@ -191,6 +195,17 @@ for i, a in enumerate(shapes):
         print("loose", units[i].name, f"{near:.3f} {far:.3f}", a[1].round(3), a[2].round(3))
 print(f"units {len(units)} overlaps {bad} loose {loose} size {box.round(2)} low {allv[:, 2].min():.4f}",
       f"objects {len(bpy.data.objects)} rigid {sum(o.rigid_body is not None for o in bpy.data.objects)}")
+if case == "sets":
+    assert all(o.matrix_world == before[o.name] for o in things), "an original moved"
+    homes = [c for c in bpy.data.collections if c.name.startswith("Gravity Pack")]
+    boxes = [o for o in bpy.data.objects if o.name.startswith("crate")]
+    assert len(homes) == 3 and len(boxes) == 3 and len(units) == 60
+    spots = [np.sort([(o.matrix_world.translation - min(boxes, key=lambda b: (b.matrix_world.translation
+             - o.matrix_world.translation).length).matrix_world.translation).x for o in h.objects if o not in boxes])
+             for h in homes]
+    alike = min(np.abs(spots[i] - spots[j]).max() for i in range(3) for j in range(i))
+    print("least different two sets:", alike.round(3))
+    assert alike > .01, "two sets look the same"
 out = os.environ.get("SAVE")
 if out:
     bpy.ops.wm.save_as_mainfile(filepath=os.path.join(out, case + ".blend"))
