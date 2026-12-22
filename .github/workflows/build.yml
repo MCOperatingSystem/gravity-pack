@@ -1,0 +1,56 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get Blender
+        run: |
+          mkdir -p "$RUNNER_TEMP/blender"
+          cd "$RUNNER_TEMP/blender"
+          gh release download --repo MCOperatingSystem/Blender --pattern '*_amd64.deb'
+          sudo apt-get update
+          sudo apt-get install -y ./*.deb
+          rm ./*.deb
+          blender --version
+      - name: Pack for real and look for overlaps
+        run: |
+          for case in goblets block heap heavy many mixed closed; do
+            echo "::group::$case"
+            timeout 400 blender -b --factory-startup --python-exit-code 1 -P tests/run.py -- "$case"
+            echo "::endgroup::"
+          done
+      - name: Build the zip
+        run: |
+          mkdir -p dist
+          blender --command extension build --source-dir gravity_pack --output-dir dist
+          blender --command extension validate dist/*.zip
+          blender --command extension install-file -r user_default -e dist/*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gravity-pack
+          path: dist/*.zip
+      # a new version number in blender_manifest.toml makes a new release
+      - name: Release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' gravity_pack/blender_manifest.toml)
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version is out already"
+          else
+            gh release create "v$version" dist/*.zip --target "$GITHUB_SHA" --title "Gravity Pack v$version" \
+              --notes "Drag the zip into Blender 5.3 or newer to install it. Then select objects, press N in the 3D view and open the Gravity Pack tab."
+          fi
