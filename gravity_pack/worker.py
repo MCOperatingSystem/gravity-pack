@@ -248,6 +248,10 @@ def main():
         width = max((total * 2.2) ** (1 / 3) * 1.25, biggest * 2.02)
         planes, reach = planes_box(middle, width), width / 2
         rim = floor
+    # for drawing it on the way, as seen from each object's own origin
+    put("looks.npz", lambda f: np.savez(f, **{
+        f"s{i}": ((form.verts + form.centre) / scale)[np.array(form.tris)].astype(np.float32)
+        for i, form in enumerate(forms)}))
     put("plan.json", lambda f: f.write(json.dumps(who).encode()))
 
     # where they start: layers above the spot, big ones first
