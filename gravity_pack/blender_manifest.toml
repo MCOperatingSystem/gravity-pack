@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+id = "gravity_pack"
+version = "1.0.0"
+name = "Gravity Pack"
+tagline = "Drop objects into a tight pile without them merging together"
+maintainer = "MCOperatingSystem"
+type = "add-on"
+blender_version_min = "5.3.0"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Object", "Physics"]
+
+[permissions]
+files = "Hands shapes to a background Blender through a temporary folder"

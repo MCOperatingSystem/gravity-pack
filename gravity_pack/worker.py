@@ -1,0 +1,506 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Runs in its own quiet Blender in the background: lets the shapes fall, shakes them, and makes sure
+no two overlap. Writes where everything is to the job folder as it goes."""
+import functools
+import json
+import math
+import os
+import random
+import shutil
+import sys
+import threading
+import time
+
+import bpy
+import numpy as np
+from mathutils import Matrix, Quaternion, Vector
+from mathutils.bvhtree import BVHTree
+from mathutils.geometry import convex_hull_2d
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import shapes  # noqa: E402
+
+print = functools.partial(print, flush=True)
+FOLDER = sys.argv[sys.argv.index("--") + 1]
+FPS, SUBSTEPS = 30, 4
+BODIES = 1000           # most convex pieces in one run
+OK, NO_ROOM = 0, 1
+
+
+def watch_parent():
+    """The pipe closes when Blender quits or crashes: don't stay behind."""
+    try:
+        while sys.stdin.buffer.read(1):
+            pass
+    finally:
+        shutil.rmtree(FOLDER, ignore_errors=True)
+        os._exit(3)
+
+
+def put(name, write):
+    path = os.path.join(FOLDER, name)
+    with open(path + ".part", "wb") as f:
+        write(f)
+    for _ in range(20):
+        try:
+            os.replace(path + ".part", path)
+            return
+        except PermissionError:     # Windows, while the other side reads it
+            time.sleep(.02)
+
+
+def tell(stage, done):
+    put("progress.json", lambda f: f.write(json.dumps({"stage": stage, "done": round(done, 3)}).encode()))
+
+
+class Shape:
+    def __init__(self, soup, scale, gap, slop, most):
+        soup = soup.astype(float) * scale
+        soup, moved = shapes.simplify(soup)
+        points = soup.reshape(-1, 3)
+        size = float(np.ptp(points, axis=0).max())
+        groups = shapes.pieces(soup, most) if most > 1 else [points]
+        rough = [shapes.Hull(shapes.extremes(g)) for g in groups]
+        volumes = np.array([max(h.volume, 1e-9) for h in rough])
+        self.centre = (np.array([h.verts.mean(0) if len(h.verts) else g.mean(0)
+                                 for h, g in zip(rough, groups)]) * volumes[:, None]).sum(0) / volumes.sum()
+        flat = size * .008      # planes and other flat things still need a body
+        look = shapes.MANY if len(groups) == 1 else shapes.FEW
+        self.real = [shapes.around(g - self.centre, gap / 2 + moved, size, look) for g in groups]
+        self.body = [shapes.light(h, flat if np.ptp(h.verts, axis=0).min() < flat else slop, size,
+                                  60 if len(groups) == 1 else 32) for h in self.real]
+        self.volume = sum(h.volume for h in self.body)
+        # hollows only get filled partly by others
+        self.takes = (self.volume + shapes.Hull(shapes.extremes(points)).volume) / 2
+        self.radius = max(float(np.linalg.norm(h.verts, axis=1).max()) for h in self.body)
+        self.verts = np.concatenate([h.verts for h in self.real])
+        start = np.cumsum([0] + [len(h.verts) for h in self.real])
+        self.tris = np.concatenate([h.tris + s for h, s in zip(self.real, start)]).tolist()
+        self.normals = np.concatenate([np.cross(h.verts[h.tris[:, 1]] - h.verts[h.tris[:, 0]],
+                                                h.verts[h.tris[:, 2]] - h.verts[h.tris[:, 0]]) for h in self.real])
+        self.normals /= np.maximum(np.linalg.norm(self.normals, axis=1), 1e-12)[:, None]
+        self.meshes = []
+
+    def make_meshes(self):
+        if not self.meshes:
+            for h in self.body:
+                me = bpy.data.meshes.new("piece")
+                me.from_pydata(h.verts.tolist(), [], h.tris.tolist())
+                self.meshes.append(me)
+        return self.meshes
+
+
+def planes_box(centre, width):
+    return [(np.array(n, float), float(np.dot(n, centre)) + width / 2)
+            for n in ((1, 0), (-1, 0), (0, 1), (0, -1))]
+
+
+def look_inside(tree, low, high):
+    """The inner outline of a container, seen from its middle: (planes, rim height)."""
+    mid = (low + high) / 2
+    tall = high[2] - low[2]
+    reach = float(np.linalg.norm(high[:2] - low[:2]))
+    angles = [2 * math.pi * k / 48 for k in range(48)]
+    levels = [low[2] + tall * (i + .5) / 24 for i in range(24)]
+    rims, hits = [], []
+    for a in angles:
+        way = Vector((math.cos(a), math.sin(a), 0))
+        found = [(z, hit[3]) for z in levels
+                 if (hit := tree.ray_cast(Vector((mid[0], mid[1], z)), way, reach))[0] is not None]
+        hits.append(found)
+        if found:
+            rims.append(found[-1][0] + tall / 48)
+    rim = float(np.sort(rims)[int(len(rims) * .3)]) if rims else float(high[2])
+    edge = []
+    for a, found in zip(angles, hits):
+        c, s = math.cos(a), math.sin(a)
+        near = [d for z, d in found if low[2] + (rim - low[2]) * .5 <= z <= rim]
+        side = min((high[0] - low[0]) / 2 / max(abs(c), 1e-6), (high[1] - low[1]) / 2 / max(abs(s), 1e-6))
+        d = min(near) if near else side
+        edge.append((mid[0] + c * d, mid[1] + s * d))
+    ring = [np.array(edge[i]) for i in convex_hull_2d(edge)]
+    middle = np.mean(ring, axis=0)
+    planes = []
+    for p, q in zip(ring, ring[1:] + ring[:1]):
+        n = np.array([(q - p)[1], -(q - p)[0]])
+        if np.linalg.norm(n) < reach * 1e-5:
+            continue
+        n /= np.linalg.norm(n)
+        if n @ (p - middle) < 0:
+            n = -n
+        if not any(m @ n > .9999 for m, _ in planes):
+            planes.append((n, float(n @ p)))
+    return planes, rim
+
+
+def area_of(planes, middle, reach):
+    """Rough area inside the planes."""
+    g = np.linspace(-reach, reach, 60)
+    pts = np.stack(np.meshgrid(g, g), -1).reshape(-1, 2) + middle
+    inside = np.all([pts @ n <= d for n, d in planes], axis=0)
+    return float(inside.mean()) * (2 * reach) ** 2
+
+
+class World:
+    def __init__(self):
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        self.scene = s = bpy.context.scene
+        s.render.fps, s.frame_start, s.frame_end = FPS, 1, 100000
+        bpy.ops.rigidbody.world_add()
+        w = self.world = s.rigidbody_world
+        w.collection = bpy.data.collections.new("bodies")
+        w.substeps_per_frame, w.solver_iterations = SUBSTEPS, 12
+        w.point_cache.frame_end = 100000
+        self.frame = 1
+
+    def add(self, name, data, shape, friction, active=False, parent=None):
+        o = bpy.data.objects.new(name, data)
+        self.scene.collection.objects.link(o)
+        self.world.collection.objects.link(o)
+        b = o.rigid_body
+        b.type = 'ACTIVE' if active else 'PASSIVE'
+        b.collision_shape = shape
+        b.use_margin, b.collision_margin = True, .004
+        b.friction, b.restitution = friction, 0
+        o.rotation_mode = 'QUATERNION'
+        o.parent = parent
+        return o
+
+    def wall(self, n, d, low, high, thick, wide, friction, middle):
+        me = bpy.data.meshes.get("wall") or bpy.data.meshes.new("wall")
+        if not me.vertices:
+            c = [(x, y, z) for x in (-.5, .5) for y in (-.5, .5) for z in (-.5, .5)]
+            me.from_pydata(c, [], shapes.Hull(np.array(c)).tris.tolist())
+        # bake the size in: rigid bodies don't like scaled objects
+        me = me.copy()
+        me.transform(Matrix.Diagonal((thick, wide, high - low, 1)))
+        o = self.add("wall", me, 'BOX', friction)
+        along = middle - n * (n @ middle)
+        o.location = (*(n * (d + thick / 2) + along), (low + high) / 2)
+        o.rotation_quaternion = Quaternion((0, 0, 1), math.atan2(n[1], n[0]))
+        return o
+
+    def step(self):
+        self.frame += 1
+        self.scene.frame_set(self.frame)
+
+
+def main():
+    with open(os.path.join(FOLDER, "job.json")) as f:
+        job = json.load(f)
+    data = np.load(os.path.join(FOLDER, "job.npz"))
+    rng = random.Random(job["seed"])
+    mode = job["mode"]
+    soups = [data[f"s{i}"] for i in range(job["shapes"])]
+    units = job["units"]        # shape, location, quaternion
+    tell("Looking at the shapes", 0)
+
+    # everything is worked out at a size the physics is good at: about 2 units an object
+    spans = [float(np.ptp(s.reshape(-1, 3), axis=0).max()) for s in soups]
+    scale = 2 / max(float(np.median([spans[u[0]] for u in units])), 1e-9)
+    gap, slop = job["gap"] * scale, .008
+    floor = job["floor"] * scale
+    spot = np.array(job["spot"], float) * scale
+    static = data["static"].astype(float) * scale
+    tree = None
+    if len(static):
+        tree = BVHTree.FromPolygons(static.reshape(-1, 3).tolist(),
+                                    np.arange(len(static) * 3).reshape(-1, 3).tolist())
+    box = None
+    if mode == "CONTAINER":
+        box = data["container"].astype(float) * scale
+        c_tree = BVHTree.FromPolygons(box.reshape(-1, 3).tolist(), np.arange(len(box) * 3).reshape(-1, 3).tolist())
+        c_low, c_high = box.min((0, 1)), box.max((0, 1))
+
+    count = max(len(units), job["count"])
+    cut = [shapes.hollow(shapes.simplify(s.astype(float))[0]) if len(soups) < 200 else True for s in soups]
+    many = sum(cut[units[i % len(units)][0]] for i in range(count))
+    if job["fill"]:
+        many = max(many, 150)
+    most = max(1, min(16, BODIES // max(many, 1)))
+    began, forms = time.time(), []
+    for i, soup in enumerate(soups):
+        late = time.time() - began > 25
+        forms.append(Shape(soup, scale, gap, slop, 1 if late or not cut[i] else most))
+        tell("Looking at the shapes", (i + 1) / len(soups))
+
+    def average():
+        return float(np.mean([forms[u[0]].takes for u in units]))
+
+    if mode == "CONTAINER":
+        planes, rim = look_inside(c_tree, c_low, c_high)
+        middle = (c_low[:2] + c_high[:2]) / 2
+        reach = float((c_high - c_low)[:2].max()) / 2
+        # no use pouring in more copies than can fit
+        fits_in = area_of(planes, middle, reach) * (rim - c_low[2]) * .75 / average()
+        count = int(max(min(fits_in, job["limit"] if job["fill"] else count), len(units)))
+    middle = spot[:2] if mode != "CONTAINER" else middle
+
+    who = [i % len(units) for i in range(count)]            # which selected thing each one is (a copy of)
+    form = [forms[units[w][0]] for w in who]
+    total = sum(f.takes for f in form)
+    biggest = max(f.radius for f in form)
+    if mode == "BOX":
+        width = job["width"] * scale or max((total / .55) ** (1 / 3), biggest * 2.02)
+        planes, rim, reach = planes_box(middle, width), floor, width / 2
+    elif mode == "HEAP":
+        width = max((total * 2.2) ** (1 / 3) * 1.25, biggest * 2.02)
+        planes, reach = planes_box(middle, width), width / 2
+        rim = floor
+    put("plan.json", lambda f: f.write(json.dumps(who).encode()))
+
+    # where they start: layers above the spot, big ones first
+    top = floor
+    if len(static):
+        near = static.reshape(-1, 3)
+        inside = np.all([near[:, :2] @ n <= d + biggest for n, d in planes], axis=0)
+        if inside.any():
+            top = max(top, float(near[inside, 2].max()))
+    order = list(range(count))
+    rng.shuffle(order)
+    if mode == "CONTAINER":      # may overflow: the selected ones go in first, the rest well mixed
+        order.sort(key=lambda i: i >= len(units))
+    else:                       # small ones trickle down between the big ones
+        order.sort(key=lambda i: -math.floor(math.log2(form[i].radius)))
+    start = [None] * count
+    balls = np.empty((count, 4))        # each one's surrounding ball: middle, radius
+    sides, edge = np.array([n for n, _ in planes]), np.array([d for _, d in planes])
+    for k, i in enumerate(order):
+        r = form[i].radius * 1.01
+        tries = np.array([(rng.uniform(-reach, reach), rng.uniform(-reach, reach)) for _ in range(60)]) + middle
+        tries = tries[(tries @ sides.T <= edge - r).all(1)]
+        if not len(tries):
+            tries = np.array([middle], float)
+        z = np.full(len(tries), top + .05 + r)
+        if k:
+            gone = ((tries[:, None] - balls[None, :k, :2]) ** 2).sum(2)
+            over = (r + balls[:k, 3]) ** 2 - gone
+            z = np.maximum(z, np.where(over > 0, balls[:k, 2] + np.sqrt(np.maximum(over, 0)), -np.inf).max(1))
+        best = z.argmin()
+        balls[k] = (*tries[best], z[best], r)
+        q = Quaternion(units[who[i]][2])
+        if job["tumble"]:
+            a, b, c = rng.random(), rng.random() * 2 * math.pi, rng.random() * 2 * math.pi
+            q = Quaternion((math.sqrt(1 - a) * math.sin(b), math.sqrt(1 - a) * math.cos(b),
+                            math.sqrt(a) * math.sin(c), math.sqrt(a) * math.cos(c)))
+        start[i] = Vector(balls[k, :3]), q
+    sky = float(balls[:, 2].max()) + 3 * biggest
+
+    world = World()
+    slip = .6 if mode == "HEAP" else .15
+    size = max(reach * 8, biggest * 20, 20)
+    if len(static):
+        me = bpy.data.meshes.new("things")
+        me.from_pydata(static.reshape(-1, 3).tolist(), [], np.arange(len(static) * 3).reshape(-1, 3).tolist())
+        world.add("things", me, 'MESH', slip)
+    me = bpy.data.meshes.new("floor")
+    me.from_pydata([(x, y, h) for x in (-size, size) for y in (-size, size) for h in (-2, 2)], [],
+                   shapes.Hull(np.array([(x, y, h) for x in (-1, 1) for y in (-1, 1) for h in (-1, 1)], float)).tris.tolist())
+    # below everything there is, so nothing falls forever
+    ground = min(floor, float(static[:, :, 2].min())) if len(static) else floor
+    o = world.add("floor", me, 'BOX', slip)
+    o.location = (*middle, ground - 2)
+    if mode != "HEAP":
+        for n, d in planes:
+            world.wall(n, d, rim, sky, biggest * 4 + 1, reach * 4 + biggest * 4, .05, np.array(middle))
+
+    bodies = []
+    for i in range(count):
+        meshes = form[i].make_meshes()
+        if len(meshes) == 1:
+            o = world.add("one", meshes[0], 'CONVEX_HULL', slip, True)
+        else:
+            o = world.add("one", meshes[0], 'COMPOUND', slip, True)
+            for me in meshes:
+                world.add("part", me, 'CONVEX_HULL', slip, True, o)
+        o.rigid_body.linear_damping, o.rigid_body.angular_damping = .6, .8 if mode == "HEAP" else .5
+        # not the real weights: heavy things on light ones would squash into them
+        o.rigid_body.mass = min(max(form[i].volume, 1e-3) ** (1 / 3), 3)
+        o.location, o.rotation_quaternion = start[i]
+        bodies.append(o)
+
+    def poses():
+        out = np.empty((count, 7))
+        for i, o in enumerate(bodies):
+            loc, q, _ = o.matrix_world.decompose()
+            out[i] = (*loc, *q)
+        return out
+
+    def give(name, pose, state=None):
+        out = pose.copy()
+        for i in range(count):      # from the middle of the body back to the object's own origin
+            out[i, :3] = (pose[i, :3] - np.array(Quaternion(pose[i, 3:]) @ Vector(form[i].centre))) / scale
+        table = np.concatenate([out, (np.zeros(count) if state is None else state)[:, None]], 1)
+        put(name, lambda f: np.save(f, table))
+
+    # fall, shake, rest
+    began, last_told = time.time(), 0
+    world.scene.frame_set(1)
+    pose, calm = poses(), 0
+    height = max(float(pose[:, 2].max()) - floor, 1)
+
+    def run(stage, frames, share, until_calm=True, gravity=None):
+        nonlocal pose, calm, last_told
+        calm = 0
+        for f in range(frames):
+            if gravity:
+                world.scene.gravity = gravity(f)
+            world.step()
+            if f % 3 and until_calm:
+                continue
+            new = poses()
+            shift = np.abs(new[:, :3] - pose[:, :3]).max(1)
+            # in a tight pack one or two may keep jittering: don't wait for them
+            moved = float(shift.max() if mode == "HEAP" else np.quantile(shift, .97))
+            pose = new
+            calm = calm + 1 if moved < .008 else 0
+            if time.time() - last_told > .2:
+                last_told = time.time()
+                give("live.npy", pose)
+                if stage == "Falling":
+                    part = 1 - (float(pose[:, 2].max()) - floor) / height
+                    tell(stage, share[0] + (share[1] - share[0]) * min(max(part, f / frames), 1))
+                else:
+                    tell(stage, share[0] + (share[1] - share[0]) * f / frames)
+            if job.get("debug") and f % 30 == 0:
+                print(stage, f, round(time.time() - began, 1), round(moved, 4), round(float(pose[:, 2].max()), 2))
+            if until_calm and calm >= 4 or time.time() - began > job["seconds"]:
+                break
+            time.sleep(.001)
+
+    fall = int(60 + 4 * height)
+    run("Falling", min(fall, 1500), (0, .7))
+    if job["shake"] and mode != "HEAP":
+        def tilt(f):
+            a, power = f * .9, 6 * (1 - f / 75)
+            return (math.cos(a) * power, math.sin(a) * power, -9.81 + 16 * math.sin(f * 1.1) * (1 - f / 75))
+        run("Shaking tighter", 75, (.7, .85), False, tilt)
+    world.scene.gravity = (0, 0, -9.81)
+    run("Settling", 400 if mode == "HEAP" else 120, (.85, .95))
+
+    checked = time.time()
+    turns = [np.array(Quaternion(p[3:]).to_matrix()) if np.isfinite(p).all() else np.eye(3) for p in pose]
+
+    def ease_apart():
+        """The physics lets things sink into each other a hair. Push such pairs apart, a bit at a time."""
+        known, stale = [None] * count, set(range(count))
+        used = [i for i in range(count) if np.isfinite(pose[i]).all() and pose[i, 2] > ground - .5]
+        for turn_no in range(400):
+            for i in stale:
+                if i in used:
+                    v = form[i].verts @ turns[i].T + pose[i, :3]
+                    known[i] = v.min(0), v.max(0), BVHTree.FromPolygons(v.tolist(), form[i].tris)
+            push = np.zeros((count, 3))
+            lows, highs = np.array([known[i][0] for i in used]), np.array([known[i][1] for i in used])
+            for a, i in enumerate(used):
+                if tree and (hits := known[i][2].overlap(tree)):
+                    away = -(form[i].normals[[h[0] for h in hits]] @ turns[i].T).sum(0)
+                    push[i] += 2 * away / max(np.linalg.norm(away), 1e-9)
+                if lows[a][2] < ground:
+                    push[i, 2] += 2
+                for b in np.flatnonzero((lows[:a] < highs[a]).all(1) & (highs[:a] > lows[a]).all(1)):
+                    j = used[b]
+                    if hits := known[i][2].overlap(known[j][2]):
+                        away = (form[j].normals[[h[1] for h in hits]] @ turns[j].T).sum(0) - (
+                            form[i].normals[[h[0] for h in hits]] @ turns[i].T).sum(0)
+                        if np.linalg.norm(away) < .1:
+                            away = pose[i, :3] - pose[j, :3]
+                        away = away / max(np.linalg.norm(away), 1e-9)
+                        push[i] += away
+                        push[j] -= away
+            stale = set(np.flatnonzero(np.abs(push).max(1) > 1e-9).tolist())
+            if job.get("debug") and turn_no % 30 == 0:
+                print("easing", turn_no, len(stale), round(time.time() - checked, 1))
+            if not stale or time.time() - checked > 20:
+                break
+            pose[:, :3] += push * (.004 if turn_no < 60 else .007)
+        return stale
+
+    if mode == "BOX" and not len(static):       # all of it a hair wider first, which solves most
+        base = np.array([*middle, floor])
+        pose[:, :3] = base + (pose[:, :3] - base) * 1.012
+    eased = ease_apart()
+
+    # Now make sure: every pair, the ones that are fine first. Whatever still overlaps
+    # is moved to the nearest place where it doesn't.
+    state = np.zeros(count)
+    placed = []         # (low, high, tree, i, rotation, location)
+
+    def shape_at(i, loc, turn):
+        v = form[i].verts @ turn.T + loc
+        return v, v.min(0), v.max(0)
+
+    def holds(i, turn, loc, points):
+        p = (points - loc) @ turn
+        return any((h.outside(p) < -1e-6).any() for h in form[i].real if len(h.n))
+
+    def free(i, loc, turn):
+        v, low, high = shape_at(i, loc, turn)
+        if low[2] < ground - 1e-4:
+            return None
+        near = [p for p in placed if (p[0] <= high).all() and (p[1] >= low).all()]
+        own = BVHTree.FromPolygons(v.tolist(), form[i].tris)
+        if tree and own.overlap(tree):
+            return None
+        for p in near:
+            if own.overlap(p[2]) or holds(p[3], p[4], p[5], v) or holds(
+                    i, turn, loc, form[p[3]].verts @ p[4].T + p[5]):
+                return None
+        return low, high, own, i, turn, loc
+
+    def fits(i, loc):
+        if not np.isfinite(loc).all() or loc[2] < ground - .5:
+            return False
+        if mode == "CONTAINER":
+            return c_low[2] - .1 < loc[2] < rim and all(n @ loc[:2] < d + form[i].radius * .5 for n, d in planes)
+        return True
+
+    nudged = 0
+    for k, i in enumerate(sorted(np.argsort(pose[:, 2]).tolist(), key=lambda i: i in eased)):
+        loc = pose[i, :3].copy()
+        turn = turns[i]
+        if not np.isfinite(loc).all() and mode != "CONTAINER":
+            loc = np.array([*middle, floor + form[i].radius])
+        spot_found = free(i, loc, turn) if fits(i, loc) else None
+        if spot_found is None and fits(i, loc):
+            home = np.array([*(np.array(middle) - loc[:2]), 0.])
+            home /= max(np.linalg.norm(home), 1e-9)
+            up, side = np.array([0, 0, 1.]), np.array([-home[1], home[0], 0])
+            step, before = form[i].radius * .004, 0
+            # without a container there's always room on top
+            limit = form[i].radius * (.4 if i >= len(units) else 1.5) if mode == "CONTAINER" else sky * 2 + 100
+            while spot_found is None and step < limit:
+                for way in (up, up + home, home, up + side, up - side):
+                    if fits(i, loc + way * step) and (spot_found := free(i, loc + way * step, turn)):
+                        break
+                else:
+                    before, step = step, step * 1.4
+            if spot_found:      # and back as close as it goes
+                for _ in range(5):
+                    half = (before + step) / 2
+                    if fits(i, loc + way * half) and (closer := free(i, loc + way * half, turn)):
+                        spot_found, step = closer, half
+                    else:
+                        before = half
+            nudged += 1
+            if job.get("debug"):
+                print("nudged", units[who[i]][0], "by", spot_found and (spot_found[5] - loc).round(3), "size", round(form[i].radius, 2))
+        if spot_found is None:
+            state[i] = NO_ROOM
+        else:
+            pose[i, :3] = spot_found[5]
+            placed.append(spot_found)
+        if k % 20 == 0:
+            tell("Checking that nothing overlaps", .95 + .05 * k / count)
+    pose = np.nan_to_num(pose)
+    give("done.npy", pose, state)
+    print("Gravity Pack:", count, "objects,", world.frame, "steps,", len(eased), "stuck,", nudged, "nudged,",
+          int(state.sum()), "without room,", round(checked - began, 1), "s falling,",
+          round(time.time() - checked, 1), "s checking")
+
+
+threading.Thread(target=watch_parent, daemon=True).start()
+main()
+sys.stdout.flush()
+os._exit(0)
