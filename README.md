@@ -13,6 +13,6 @@ Select objects, press N in the 3D view, open the Gravity Pack tab and click Drop
 - Release: raise `version` in `gravity_pack/blender_manifest.toml` and merge to main.
 - Build: `blender --command extension build --source-dir gravity_pack --output-dir dist`
 - Test: `blender -b --factory-startup --python-exit-code 1 -P tests/run.py -- CASE`
-  (goblets, block, heap, heavy, many, mixed, closed, sets). Checks the real meshes for overlaps.
+  (goblets, block, heap, heavy, many, mixed, closed, sets, bounds-box, bounds-ball, bounds-L, bounds-crate). Checks the real meshes for overlaps.
 
 GPL-3.0-or-later

@@ -25,6 +25,7 @@ from mathutils import Matrix, Quaternion, Vector
 AT_ONCE = 2                     # simulations side by side, the rest wait
 LIMIT = 1000                    # most objects in one go
 MOST_TRIANGLES = 3_000_000      # of the things they land on
+HOLDS = {'CONTAINER', 'BOUNDS'}     # these need an object to pack into
 SOLID = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META', 'CURVES'}
 
 
@@ -98,7 +99,7 @@ def container_of(context):
 def picked(context):
     s = context.scene.gravity_pack
     out = [o for o in context.selected_objects if o.type in SOLID | {'EMPTY', 'ARMATURE'}]
-    if s.mode == 'CONTAINER' and (c := container_of(context)):
+    if s.mode in HOLDS and (c := container_of(context)):
         family = {c, *c.children_recursive}
         out = [o for o in out if o not in family]
     return out
@@ -134,9 +135,10 @@ class Contents:
     def __init__(self, context):
         s = context.scene.gravity_pack
         self.scene = context.scene.session_uid
-        container = self.container = container_of(context) if s.mode == 'CONTAINER' else None
-        if s.mode == 'CONTAINER' and not container:
-            raise Problem("Choose the object to fill first, for example a crate.")
+        container = self.container = container_of(context) if s.mode in HOLDS else None
+        if s.mode in HOLDS and not container:
+            raise Problem("Choose the object to fill first, for example a crate." if s.mode == 'CONTAINER' else
+                          "Choose the object to use as bounds first.")
         roots = find_units(picked(context))
         if container:
             roots = [r for r in roots if container is not r and container not in r.children_recursive]
@@ -169,6 +171,9 @@ class Contents:
         if container and not box:
             raise Problem(f"{container.name} has no visible surface to fill.")
         self.box = np.concatenate(box) if box else None
+        self.bounds = s.mode == 'BOUNDS'
+        if self.bounds and np.ptp(self.box.reshape(-1, 3), axis=0).min() <= 0:
+            raise Problem(f"{container.name} is flat, so there's no space inside. Use something with a volume.")
         self.box_start = container.matrix_world.copy() if container else None
         self.box_uid = container.session_uid if container else None
         self.uids = [r.session_uid for r in roots]
@@ -214,7 +219,7 @@ class Job:
         count = len(c.units)
         if s.amount == 'COUNT':
             count = max(count, s.count)
-        fill = self.filling = s.amount == 'FULL' and s.mode == 'CONTAINER'
+        fill = self.filling = s.amount == 'FULL' and s.mode in HOLDS
         if s.mode == 'BOX' and s.width and s.width < c.widest * .5:
             raise Problem("The block is narrower than the objects. Make Width bigger, or 0 for automatic.")
 
@@ -241,7 +246,7 @@ class Job:
 
         if c.container:
             walls = c.box + self.shift
-            floor, static, near = float(self.region[0][2]), [walls], self.region
+            floor, static, near = float(self.region[0][2]), [] if c.bounds else [walls], self.region
             middle = (self.region[0] + self.region[1]) / 2
         else:
             middle = middle + self.shift
@@ -436,7 +441,8 @@ class Job:
         if not home.objects:
             bpy.data.collections.remove(home)
         if not packed:
-            return [], "Nothing fitted. The container has to be open at the top and big enough", True
+            return [], ("Nothing fitted. The bounds have to be bigger" if c.bounds else
+                        "Nothing fitted. The container has to be open at the top and big enough"), True
         if stayed:
             return packed, f"Packed {len(packed)}. {stayed} didn't fit and stayed where they were", True
         if missing and not self.filling:
@@ -597,6 +603,12 @@ class GRAVITY_OT_pack(bpy.types.Operator):
             self.report({'WARNING'}, str(e))
             return []
         s.seed = seed
+        if contents.bounds and contents.container.display_type not in {'WIRE', 'BOUNDS'}:
+            # it would hide everything inside
+            contents.container.display_type = 'WIRE'
+            contents.container.hide_render = True
+            if not bpy.app.background:
+                bpy.ops.ed.undo_push(message="Use as Bounds")
         # nothing of the scene may be held on to from here on
         contents.deps = contents.index = contents.inside = None
         contents.container = bool(contents.container)
@@ -650,8 +662,9 @@ class GravityPackSettings(bpy.types.PropertyGroup):
     mode: EnumProperty(name="Into", items=[
         ('BOX', "Tight Block", "Packed between four invisible walls, which are gone afterwards"),
         ('CONTAINER', "An Object", "Poured into something, like a crate or a bucket"),
+        ('BOUNDS', "Inside Bounds", "Kept inside the outside of an object of any shape. It isn't solid, only the limit"),
         ('HEAP', "Loose Heap", "Poured out with nothing to hold it together")])
-    container: PointerProperty(name="Fill", type=bpy.types.Object, description="The object to fill, open at the top",
+    container: PointerProperty(name="Fill", type=bpy.types.Object, description="The object to pack into",
                                poll=lambda self, o: o.type in SOLID | {'EMPTY'})
     amount: EnumProperty(name="Amount", items=[
         ('PICKED', "Selected", "Only the selected objects"),
@@ -689,16 +702,16 @@ class GRAVITY_PT_panel(bpy.types.Panel):
         layout.use_property_decorate = False
         col = layout.column()
         col.prop(s, "mode")
-        if s.mode == 'CONTAINER':
-            col.prop(s, "container")
+        if s.mode in HOLDS:
+            col.prop(s, "container", text="Bounds" if s.mode == 'BOUNDS' else "Fill")
         elif s.mode == 'BOX':
             col.prop(s, "width")
         col = layout.column()
         col.prop(s, "amount")
         if s.amount == 'COUNT':
             col.prop(s, "count")
-        elif s.amount == 'FULL' and s.mode != 'CONTAINER':
-            col.label(text="Only works Into: An Object", icon='INFO')
+        elif s.amount == 'FULL' and s.mode not in HOLDS:
+            col.label(text="Only for An Object and Inside Bounds", icon='INFO')
         col.prop(s, "sets")
         col = layout.column()
         col.prop(s, "gap")

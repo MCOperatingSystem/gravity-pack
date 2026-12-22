@@ -95,6 +95,22 @@ def planes_box(centre, width):
             for n in ((1, 0), (-1, 0), (0, 1), (0, -1))]
 
 
+def planes_around(ring, reach):
+    """The straight walls of a convex outline."""
+    middle = np.mean(ring, axis=0)
+    planes = []
+    for p, q in zip(ring, ring[1:] + ring[:1]):
+        n = np.array([(q - p)[1], -(q - p)[0]])
+        if np.linalg.norm(n) < reach * 1e-5:
+            continue
+        n /= np.linalg.norm(n)
+        if n @ (p - middle) < 0:
+            n = -n
+        if not any(m @ n > .9999 for m, _ in planes):
+            planes.append((n, float(n @ p)))
+    return planes
+
+
 def look_inside(tree, low, high):
     """The inner outline of a container, seen from its middle: (planes, rim height)."""
     mid = (low + high) / 2
@@ -119,18 +135,29 @@ def look_inside(tree, low, high):
         d = min(near) if near else side
         edge.append((mid[0] + c * d, mid[1] + s * d))
     ring = [np.array(edge[i]) for i in convex_hull_2d(edge)]
-    middle = np.mean(ring, axis=0)
-    planes = []
-    for p, q in zip(ring, ring[1:] + ring[:1]):
-        n = np.array([(q - p)[1], -(q - p)[0]])
-        if np.linalg.norm(n) < reach * 1e-5:
-            continue
-        n /= np.linalg.norm(n)
-        if n @ (p - middle) < 0:
-            n = -n
-        if not any(m @ n > .9999 for m, _ in planes):
-            planes.append((n, float(n @ p)))
-    return planes, rim
+    return planes_around(ring, reach), rim
+
+
+def outline(soup):
+    """The outside of the object used as bounds, facing outwards. An odd shape counts as it is when it's one
+    solid thing; anything open, hollow or in parts gets the simplest shape around all of it."""
+    soup, _ = shapes.simplify(soup)
+    points = np.unique(soup.reshape(-1, 3), axis=0)
+    hull = shapes.Hull(points if len(points) < 3000 else shapes.extremes(points, shapes.MANY))
+    size = float(np.ptp(points, axis=0).max())
+    if hull.volume < size ** 3 * 1e-5:
+        raise SystemExit("flat bounds")
+    around = hull.verts[hull.tris]
+    volume = float(np.einsum("ij,ij->i", soup[:, 0], np.cross(soup[:, 1], soup[:, 2])).sum() / 6)
+    if volume < 0:
+        soup, volume = soup[:, ::-1], -volume
+    if not .35 < volume / hull.volume < .97:
+        return around
+    _, ids = np.unique(np.round(soup.reshape(-1, 3) / size, 5), axis=0, return_inverse=True)
+    ids = ids.reshape(-1, 3)
+    edges = np.sort(np.concatenate([ids[:, [0, 1]], ids[:, [1, 2]], ids[:, [2, 0]]]), axis=1)
+    _, times = np.unique(edges[edges[:, 0] != edges[:, 1]], axis=0, return_counts=True)
+    return soup if (times == 2).all() else around
 
 
 def area_of(planes, middle, reach):
@@ -147,6 +174,8 @@ class World:
             bpy.data.objects.remove(o)
         self.scene = s = bpy.context.scene
         s.render.fps, s.frame_start, s.frame_end = FPS, 1, 100000
+        if s.rigidbody_world:
+            bpy.ops.rigidbody.world_remove()
         bpy.ops.rigidbody.world_add()
         w = self.world = s.rigidbody_world
         w.collection = bpy.data.collections.new("bodies")
@@ -203,8 +232,19 @@ def main():
     floor = job["floor"] * scale
     spot = np.array(job["spot"], float) * scale
     static = data["static"].astype(float) * scale
-    tree = None
-    if len(static):
+    tree = bounds = None
+    if mode == "BOUNDS":
+        bounds = outline(data["container"].astype(float) * scale)
+        normal = np.cross(bounds[:, 1] - bounds[:, 0], bounds[:, 2] - bounds[:, 0])
+        normal /= np.maximum(np.linalg.norm(normal, axis=1), 1e-12)[:, None]
+        things, whole = static, np.concatenate([static, bounds])
+        tree = BVHTree.FromPolygons(whole.reshape(-1, 3).tolist(),
+                                    np.arange(len(whole) * 3).reshape(-1, 3).tolist())
+        edge_tree = BVHTree.FromPolygons(bounds.reshape(-1, 3).tolist(),
+                                         np.arange(len(bounds) * 3).reshape(-1, 3).tolist())
+        # poured in from above, so without a lid at first
+        static = np.concatenate([things, bounds[normal[:, 2] < .2]])
+    elif len(static):
         tree = BVHTree.FromPolygons(static.reshape(-1, 3).tolist(),
                                     np.arange(len(static) * 3).reshape(-1, 3).tolist())
     box = None
@@ -235,7 +275,16 @@ def main():
         # no use pouring in more copies than can fit
         fits_in = area_of(planes, middle, reach) * (rim - c_low[2]) * .75 / average()
         count = int(max(min(fits_in, job["limit"] if job["fill"] else count), len(units)))
-    middle = spot[:2] if mode != "CONTAINER" else middle
+    elif mode == "BOUNDS":
+        corners = bounds.reshape(-1, 3)
+        c_low, c_high = corners.min(0), corners.max(0)
+        middle, reach, rim = (c_low[:2] + c_high[:2]) / 2, float((c_high - c_low)[:2].max()) / 2, floor
+        flat = [Vector(p) for p in np.unique(corners[:, :2].round(5), axis=0)]
+        planes = planes_around([np.array(flat[i]) for i in convex_hull_2d(flat)], reach)
+        fits_in = area_of(planes, middle, reach) * (c_high[2] - c_low[2]) * .65 / average()
+        count = int(max(min(fits_in, job["limit"] if job["fill"] else count), len(units)))
+    else:
+        middle = spot[:2]
 
     who = [i % len(units) for i in range(count)]            # which selected thing each one is (a copy of)
     form = [forms[units[w][0]] for w in who]
@@ -255,7 +304,7 @@ def main():
     put("plan.json", lambda f: f.write(json.dumps(who).encode()))
 
     # where they start: layers above the spot, big ones first
-    top = floor
+    top = float(c_high[2]) if mode == "BOUNDS" else floor
     if len(static):
         near = static.reshape(-1, 3)
         inside = np.all([near[:, :2] @ n <= d + biggest for n, d in planes], axis=0)
@@ -263,7 +312,7 @@ def main():
             top = max(top, float(near[inside, 2].max()))
     order = list(range(count))
     rng.shuffle(order)
-    if mode == "CONTAINER":      # may overflow: the selected ones go in first, the rest well mixed
+    if mode in ("CONTAINER", "BOUNDS"):      # may overflow: the selected ones go in first, the rest well mixed
         order.sort(key=lambda i: i >= len(units))
     else:                       # small ones trickle down between the big ones
         order.sort(key=lambda i: -math.floor(math.log2(form[i].radius)))
@@ -291,42 +340,59 @@ def main():
         start[i] = Vector(balls[k, :3]), q
     sky = float(balls[:, 2].max()) + 3 * biggest
 
-    world = World()
     slip = .6 if mode == "HEAP" else .15
     size = max(reach * 8, biggest * 20, 20)
-    if len(static):
-        me = bpy.data.meshes.new("things")
-        me.from_pydata(static.reshape(-1, 3).tolist(), [], np.arange(len(static) * 3).reshape(-1, 3).tolist())
-        world.add("things", me, 'MESH', slip)
-    me = bpy.data.meshes.new("floor")
-    me.from_pydata([(x, y, h) for x in (-size, size) for y in (-size, size) for h in (-2, 2)], [],
-                   shapes.Hull(np.array([(x, y, h) for x in (-1, 1) for y in (-1, 1) for h in (-1, 1)], float)).tris.tolist())
     # below everything there is, so nothing falls forever
     ground = min(floor, float(static[:, :, 2].min())) if len(static) else floor
-    o = world.add("floor", me, 'BOX', slip)
-    o.location = (*middle, ground - 2)
-    if mode != "HEAP":
-        for n, d in planes:
-            world.wall(n, d, rim, sky, biggest * 4 + 1, reach * 4 + biggest * 4, .05, np.array(middle))
+    bodies = [None] * count
 
-    bodies = []
-    for i in range(count):
-        meshes = form[i].make_meshes()
-        if len(meshes) == 1:
-            o = world.add("one", meshes[0], 'CONVEX_HULL', slip, True)
-        else:
-            o = world.add("one", meshes[0], 'COMPOUND', slip, True)
-            for me in meshes:
-                world.add("part", me, 'CONVEX_HULL', slip, True, o)
-        o.rigid_body.linear_damping, o.rigid_body.angular_damping = .6, .8 if mode == "HEAP" else .5
-        # not the real weights: heavy things on light ones would squash into them
-        o.rigid_body.mass = min(max(form[i].volume, 1e-3) ** (1 / 3), 3)
-        o.location, o.rotation_quaternion = start[i]
-        bodies.append(o)
+    def build(solid, top, which):
+        """The physics world: what's solid, walls up to the top, and the objects at their start."""
+        world = World()
+        if len(solid):
+            me = bpy.data.meshes.new("things")
+            me.from_pydata(solid.reshape(-1, 3).tolist(), [], np.arange(len(solid) * 3).reshape(-1, 3).tolist())
+            world.add("things", me, 'MESH', slip)
+        me = bpy.data.meshes.new("floor")
+        around = [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+        me.from_pydata([(x * size, y * size, z * 2) for x, y, z in around], [],
+                       shapes.Hull(np.array(around, float)).tris.tolist())
+        o = world.add("floor", me, 'BOX', slip)
+        o.location = (*middle, ground - 2)
+        if mode != "HEAP":
+            # no longer than needed, or every wall is tested against every object all the time
+            thick = biggest * 1.5 + .5
+            order = sorted(planes, key=lambda p: math.atan2(p[0][1], p[0][0]))
+            for (n0, d0), (n, d), (n1, d1) in zip(order[-1:] + order[:-1], order, order[1:] + order[:1]):
+                a, b = (np.linalg.solve(np.array([n, m]), np.array([d, e])) for m, e in ((n0, d0), (n1, d1)))
+                turn = min(max(math.acos(min(max(float(n @ m), -1), 1)) for m in (n0, n1)), 2.6)
+                wide = float(np.linalg.norm(a - b)) + 2 * thick * math.tan(turn / 2) + .1
+                world.wall(n, d, rim, top, thick, wide, .05, (a + b) / 2)
+        bodies[:] = [None] * count
+        for i in which:
+            meshes = form[i].make_meshes()
+            if len(meshes) == 1:
+                o = world.add("one", meshes[0], 'CONVEX_HULL', slip, True)
+            else:
+                o = world.add("one", meshes[0], 'COMPOUND', slip, True)
+                for me in meshes:
+                    world.add("part", me, 'CONVEX_HULL', slip, True, o)
+            o.rigid_body.linear_damping, o.rigid_body.angular_damping = .6, .8 if mode == "HEAP" else .5
+            # not the real weights: heavy things on light ones would squash into them
+            o.rigid_body.mass = min(max(form[i].volume, 1e-3) ** (1 / 3), 3)
+            o.location, o.rotation_quaternion = start[i]
+            bodies[i] = o
+        world.scene.frame_set(1)
+        return world
+
+    world = build(static, sky, range(count))
+    pose = np.zeros((count, 7))
 
     def poses():
-        out = np.empty((count, 7))
+        out = pose.copy()
         for i, o in enumerate(bodies):
+            if o is None:
+                continue
             loc, q, _ = o.matrix_world.decompose()
             out[i] = (*loc, *q)
         return out
@@ -340,7 +406,6 @@ def main():
 
     # fall, shake, rest
     began, last_told = time.time(), 0
-    world.scene.frame_set(1)
     pose, calm = poses(), 0
     height = max(float(pose[:, 2].max()) - floor, 1)
 
@@ -381,7 +446,104 @@ def main():
             return (math.cos(a) * power, math.sin(a) * power, -9.81 + 16 * math.sin(f * 1.1) * (1 - f / 75))
         run("Shaking tighter", 75, (.7, .85), False, tilt)
     world.scene.gravity = (0, 0, -9.81)
-    run("Settling", 400 if mode == "HEAP" else 120, (.85, .95))
+    run("Settling", 400 if mode == "HEAP" else 120, (.85, .92 if bounds is not None else .95))
+
+    lost = set()
+    state = np.zeros(count)
+    placed = []         # (low, high, tree, i, rotation, location)
+
+    def shape_at(i, loc, turn):
+        v = form[i].verts @ turn.T + loc
+        return v, v.min(0), v.max(0)
+
+    def holds(i, turn, loc, points):
+        p = (points - loc) @ turn
+        return any((h.outside(p) < -1e-6).any() for h in form[i].real if len(h.n))
+
+    def free(i, loc, turn):
+        v, low, high = shape_at(i, loc, turn)
+        if low[2] < ground - 1e-4:
+            return None
+        near = [p for p in placed if (p[0] <= high).all() and (p[1] >= low).all()]
+        own = BVHTree.FromPolygons(v.tolist(), form[i].tris)
+        if tree and own.overlap(tree):
+            return None
+        for p in near:
+            if own.overlap(p[2]) or holds(p[3], p[4], p[5], v) or holds(
+                    i, turn, loc, form[p[3]].verts @ p[4].T + p[5]):
+                return None
+        return low, high, own, i, turn, loc
+
+    def fits(i, loc):
+        if not np.isfinite(loc).all() or loc[2] < ground - .5:
+            return False
+        if mode == "BOUNDS":
+            near, n, _, _ = edge_tree.find_nearest(loc.tolist())
+            return i not in lost and (Vector(loc) - near).dot(n) < 0
+        if mode == "CONTAINER":
+            return c_low[2] - .1 < loc[2] < rim and all(n @ loc[:2] < d + form[i].radius * .5 for n, d in planes)
+        return True
+
+    if bounds is not None:
+        def sticks_out(i):
+            """How far something is outside the bounds."""
+            loc, q = pose[i, :3], np.array(Quaternion(pose[i, 3:]).to_matrix())
+            worst = -1.
+            for p in np.concatenate([[loc], form[i].verts @ q.T + loc]).tolist():
+                near, n, _, far = edge_tree.find_nearest(p)
+                if (Vector(p) - near).dot(n) > 0:
+                    worst = max(worst, far)
+            return worst
+        # what reaches over the edge goes, then the rest settles again with the lid on
+        lost = {i for i in range(count) if not np.isfinite(pose[i]).all() or sticks_out(i) > form[i].radius * .1}
+
+        def settle(share):
+            kept = [i for i in range(count) if i not in lost]
+            for i in kept:
+                start[i] = Vector(pose[i, :3]), Quaternion(pose[i, 3:])
+            if kept:
+                nonlocal world
+                world = build(whole, float(c_high[2]) + 1, kept)
+                run("Settling", 90, share)
+
+        def fill_up():
+            """What didn't fit gets another chance wherever there's still space."""
+            placed.clear()
+            for i in range(count):
+                if i not in lost:
+                    turn = np.array(Quaternion(pose[i, 3:]).to_matrix())
+                    v, low, high = shape_at(i, pose[i, :3], turn)
+                    placed.append((low, high, BVHTree.FromPolygons(v.tolist(), form[i].tris), i, turn, pose[i, :3].copy()))
+            until, more = time.time() + 12, 0
+            for i in sorted(lost):
+                for _ in range(60):
+                    if time.time() > until:
+                        break
+                    loc = np.array([rng.uniform(a, b) for a, b in zip(c_low, c_high)])
+                    q = Quaternion(units[who[i]][2])
+                    if job["tumble"]:
+                        q = Quaternion([rng.gauss(0, 1) for _ in range(4)]).normalized()
+                    lost.discard(i)
+                    spot = free(i, loc, np.array(q.to_matrix())) if fits(i, loc) else None
+                    if spot:
+                        placed.append(spot)
+                        pose[i] = (*loc, *q)
+                        more += 1
+                        break
+                    lost.add(i)
+            placed.clear()
+            return more
+
+        settle((.92, .93))
+        for k in range(3):
+            more = fill_up()
+            if job.get("debug"):
+                print("filled up with", more)
+            if not more:
+                break
+            settle((.93 + k * .006, .936 + k * .006))
+        # the lid may not have held everything
+        lost |= {i for i in range(count) if i not in lost and sticks_out(i) > form[i].radius * .1}
 
     checked = time.time()
     turns = [np.array(Quaternion(p[3:]).to_matrix()) if np.isfinite(p).all() else np.eye(3) for p in pose]
@@ -389,7 +551,9 @@ def main():
     def ease_apart():
         """The physics lets things sink into each other a hair. Push such pairs apart, a bit at a time."""
         known, stale = [None] * count, set(range(count))
-        used = [i for i in range(count) if np.isfinite(pose[i]).all() and pose[i, 2] > ground - .5]
+        if len(lost) == count:
+            return set()
+        used = [i for i in range(count) if i not in lost and np.isfinite(pose[i]).all() and pose[i, 2] > ground - .5]
         for turn_no in range(400):
             for i in stale:
                 if i in used:
@@ -428,43 +592,11 @@ def main():
 
     # Now make sure: every pair, the ones that are fine first. Whatever still overlaps
     # is moved to the nearest place where it doesn't.
-    state = np.zeros(count)
-    placed = []         # (low, high, tree, i, rotation, location)
-
-    def shape_at(i, loc, turn):
-        v = form[i].verts @ turn.T + loc
-        return v, v.min(0), v.max(0)
-
-    def holds(i, turn, loc, points):
-        p = (points - loc) @ turn
-        return any((h.outside(p) < -1e-6).any() for h in form[i].real if len(h.n))
-
-    def free(i, loc, turn):
-        v, low, high = shape_at(i, loc, turn)
-        if low[2] < ground - 1e-4:
-            return None
-        near = [p for p in placed if (p[0] <= high).all() and (p[1] >= low).all()]
-        own = BVHTree.FromPolygons(v.tolist(), form[i].tris)
-        if tree and own.overlap(tree):
-            return None
-        for p in near:
-            if own.overlap(p[2]) or holds(p[3], p[4], p[5], v) or holds(
-                    i, turn, loc, form[p[3]].verts @ p[4].T + p[5]):
-                return None
-        return low, high, own, i, turn, loc
-
-    def fits(i, loc):
-        if not np.isfinite(loc).all() or loc[2] < ground - .5:
-            return False
-        if mode == "CONTAINER":
-            return c_low[2] - .1 < loc[2] < rim and all(n @ loc[:2] < d + form[i].radius * .5 for n, d in planes)
-        return True
-
     nudged = 0
     for k, i in enumerate(sorted(np.argsort(pose[:, 2]).tolist(), key=lambda i: i in eased)):
         loc = pose[i, :3].copy()
         turn = turns[i]
-        if not np.isfinite(loc).all() and mode != "CONTAINER":
+        if not np.isfinite(loc).all() and mode in ("BOX", "HEAP"):
             loc = np.array([*middle, floor + form[i].radius])
         spot_found = free(i, loc, turn) if fits(i, loc) else None
         if spot_found is None and fits(i, loc):
@@ -473,9 +605,9 @@ def main():
             up, side = np.array([0, 0, 1.]), np.array([-home[1], home[0], 0])
             step, before = form[i].radius * .004, 0
             # without a container there's always room on top
-            limit = form[i].radius * (.4 if i >= len(units) else 1.5) if mode == "CONTAINER" else sky * 2 + 100
+            limit = form[i].radius * (.4 if i >= len(units) else 1.5) if mode in ("CONTAINER", "BOUNDS") else sky * 2 + 100
             while spot_found is None and step < limit:
-                for way in (up, up + home, home, up + side, up - side):
+                for way in (up, up + home, home, up + side, up - side) + ((-up, home - up) if bounds is not None else ()):
                     if fits(i, loc + way * step) and (spot_found := free(i, loc + way * step, turn)):
                         break
                 else:
