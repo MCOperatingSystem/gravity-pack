@@ -48,6 +48,24 @@ def goblet(h=.18):
         (.037, .18), (.039, .13), (.027, .103), (.001, .09)]])
 
 
+def banana(long=.2, thick=.018, bend=2.2, seg=10, rings=24):
+    """A bent tube with thin ends: its simple hull is far fatter than itself."""
+    r, v, f = long / bend, [], []
+    for i in range(rings + 1):
+        t = i / rings
+        a, w = (t - .5) * bend, thick * (.25 + .75 * min(1, 4 * min(t, 1 - t)) ** .5)
+        for k in range(seg):
+            b = 2 * math.pi * k / seg
+            d = r + w * math.cos(b)
+            v.append((d * math.sin(a), w * math.sin(b), d * math.cos(a) - r))
+    for i in range(rings):
+        f += [(i * seg + k, i * seg + (k + 1) % seg, (i + 1) * seg + (k + 1) % seg, (i + 1) * seg + k) for k in range(seg)]
+    f += [tuple(range(seg))[::-1], tuple(rings * seg + k for k in range(seg))]
+    me = bpy.data.meshes.new("banana")
+    me.from_pydata(v, [], f)
+    return me
+
+
 def crate(w=.6, d=.4, h=.35, t=.02):
     bpy.ops.object.select_all(action='DESELECT')
     v, f = [], []
@@ -101,6 +119,34 @@ elif case == "heavy":      # detailed models, and a model made of an empty with 
             p.select_set(False)
         e.scale = (1, 1.5, .5)
     s.gap = .5
+elif case.startswith("bananas"):     # far too many to give each one its exact shape
+    things = [put(banana(), (0, 0, 0)), put(banana(.17, .02, 1.6), (.3, 0, 0))]
+    s.mode, s.amount, s.count = 'HEAP' if case == "bananas-heap" else 'BOX', 'COUNT', 400
+elif case == "bunches":     # heavy models, every one different, simple hulls would keep them far apart
+    rng = np.random.default_rng(5)
+    for i in range(40):
+        me = banana(.2 * rng.uniform(.8, 1.3), .018, rng.uniform(1.6, 2.4), 24, 60)
+        co = np.empty(len(me.vertices) * 3)
+        me.vertices.foreach_get("co", co)
+        co, v, f = co.reshape(-1, 3) + (0, 0, .12), [], []
+        for k in range(5):
+            a = (k - 2) * .24
+            turn = np.array([[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]])
+            f += [tuple(x + len(v) for x in p.vertices) for p in me.polygons]
+            v += (co @ turn.T).tolist()
+        me = bpy.data.meshes.new("bunch")
+        me.from_pydata(v, [], f)
+        things.append(put(me, (i * .4, 0, 0)))
+    s.mode = 'HEAP'
+elif case.startswith("one"):         # one by one
+    things = [put(banana(), (0, 0, 0)), put(goblet(), (.3, 0, 0)), put(prim("cube_add", size=.08), (.5, 0, 0))]
+    s.one, s.amount, s.count, s.mode = True, 'COUNT', 60, 'HEAP'
+    if case == "one-crate":
+        s.mode, s.container, s.amount = 'CONTAINER', crate(), 'FULL'
+    elif case == "one-box":
+        s.mode = 'BOX'
+    elif case == "one-ball":
+        s.mode, s.container, s.amount = 'BOUNDS', put(prim("uv_sphere_add", radius=.22), (2, 0, .22), "limit"), 'FULL'
 elif case == "many":
     things = [put(goblet(), (0, 0, 0)), put(prim("ico_sphere_add", radius=.05), (.3, 0, 0))]
     s.amount, s.count = 'COUNT', 500
@@ -189,7 +235,7 @@ if case == "closed":
     print("PASS closed")
     sys.exit()
 shapes = [world(o) for o in units]
-env = [] if case.startswith('bounds') else [world(o) for o in others + [o for o in bpy.data.objects if o.name.startswith('crate.')] if not o.parent]
+env = [] if s.mode == 'BOUNDS' else [world(o) for o in others + [o for o in bpy.data.objects if o.name.startswith('crate.')] if not o.parent]
 bad = 0
 for i, a in enumerate(shapes):
     for b in shapes[:i] + env:
@@ -218,12 +264,12 @@ for i, a in enumerate(shapes):
         print("loose", units[i].name, f"{near:.3f} {far:.3f}", a[1].round(3), a[2].round(3))
 print(f"units {len(units)} overlaps {bad} loose {loose} size {box.round(2)} low {allv[:, 2].min():.4f}",
       f"objects {len(bpy.data.objects)} rigid {sum(o.rigid_body is not None for o in bpy.data.objects)}")
-if case.startswith("bounds"):
+if s.mode == "BOUNDS":
     import bmesh
     b = bpy.data.objects["limit"]
     bm = bmesh.new()
     bm.from_mesh(b.data)
-    if kind == "crate":
+    if case == "bounds-crate":
         bmesh.ops.delete(bm, geom=bmesh.ops.convex_hull(bm, input=bm.verts)["geom_interior"], context='VERTS')
     bm.transform(b.matrix_world)
     limit = BVHTree.FromBMesh(bm)
